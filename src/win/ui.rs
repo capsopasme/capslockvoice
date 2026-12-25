@@ -254,7 +254,9 @@ fn make_icon((r, g, b): (u8, u8, u8)) -> Option<HICON> {
             let mix = |c: u8| ((f32::from(c) * (1.0 - white) + 255.0 * white) * disc) as u32;
             *px = ((disc * 255.0) as u32) << 24 | mix(r) << 16 | mix(g) << 8 | mix(b);
         }
-        let mask = CreateBitmap(size, size, 1, 1, None);
+        // 透明度由颜色位图的 alpha 决定，掩码全零即可（不传数据的话内容是未定义的）
+        let zeros = vec![0u8; ((size as usize).div_ceil(16) * 2) * size as usize];
+        let mask = CreateBitmap(size, size, 1, 1, Some(zeros.as_ptr().cast()));
         let icon = CreateIconIndirect(&ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,

@@ -8,6 +8,12 @@ using System.Runtime.InteropServices;
 public static class Keys {
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] static extern short GetKeyState(int vk);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string cls, string name);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    public static bool CloseApp() {
+        IntPtr hwnd = FindWindowW("CapsLockVoiceWindow", null);
+        return hwnd != IntPtr.Zero && PostMessageW(hwnd, 0x10, IntPtr.Zero, IntPtr.Zero);
+    }
     public static void CapsLock(int holdMs) {
         keybd_event(0x14, 0x3A, 0, UIntPtr.Zero);
         System.Threading.Thread.Sleep(holdMs);
@@ -26,7 +32,14 @@ $before = [Keys]::IsOn()
 $inputWorks = [Keys]::IsOn() -ne $before
 if ($inputWorks) { [Keys]::CapsLock(50) }
 
+# 放到带中文和空格的目录里跑：底层库处理这类路径是常见的坑
+$dir = Join-Path ([IO.Path]::GetTempPath()) '语音 输入测试'
+Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+Copy-Item -Recurse (Split-Path -Parent (Resolve-Path $Exe)) $dir
+$Exe = Join-Path $dir (Split-Path -Leaf $Exe)
+
 $app = Start-Process $Exe -PassThru
+$null = $app.Handle # 先取句柄，退出后才读得到 ExitCode
 try {
     Start-Sleep 12
     $app.Refresh()
@@ -35,6 +48,8 @@ try {
     Start-Sleep 15
     $app.Refresh()
     $idle = $app.TotalProcessorTime.TotalMilliseconds - $cpu
+    # 模型加载失败时进程会停在报错弹窗上，所以要看内存确认模型真的进来了
+    if ($app.WorkingSet64 -lt 200MB) { throw '模型没有加载成功' }
     Note ("启动正常；内存 {0:N0} MB；空闲 15 秒占用 CPU {1:N0} ms；线程 {2}" -f ($app.WorkingSet64 / 1MB), $idle, $app.Threads.Count)
     if ($idle -gt 200) { throw "空闲时仍在消耗 CPU：$idle ms / 15s" }
 
@@ -53,6 +68,18 @@ try {
     }
     else {
         Note '这台机器不支持模拟按键，跳过钩子测试'
+    }
+
+    $second = Start-Process $Exe -PassThru
+    if (-not $second.WaitForExit(5000)) { $second.Kill(); throw '重复启动没有自动退出' }
+
+    if ([Keys]::CloseApp()) {
+        if (-not $app.WaitForExit(10000)) { throw '退出超时' }
+        if ($app.ExitCode -ne 0) { throw "退出时崩溃，代码 $($app.ExitCode)" }
+        Note '中文路径、单实例、正常退出：通过'
+    }
+    else {
+        Note '找不到程序窗口，跳过退出测试'
     }
 }
 finally {

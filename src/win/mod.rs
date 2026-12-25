@@ -9,10 +9,12 @@
 //! 整个程序不写任何文件。
 
 mod audio;
+mod focus;
 mod hook;
 mod inject;
 mod ui;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -32,6 +34,17 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, 
 pub const APP_NAME: &str = "CapsLockVoice";
 /// 模型目录，相对 exe 所在目录（启动时会切过去，避免中文路径问题）。
 const MODEL_DIR: &str = "models";
+
+/// 点了“退出”之后不再识别、不再打字。
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+pub fn begin_quit() {
+    QUITTING.store(true, Ordering::Relaxed);
+}
+
+fn quitting() -> bool {
+    QUITTING.load(Ordering::Relaxed)
+}
 
 pub fn error_box(text: &str) {
     unsafe {
@@ -83,6 +96,8 @@ pub fn run() {
         return;
     }
     std::panic::set_hook(Box::new(|info| {
+        // 弹窗会一直挡到用户点掉为止，先让钩子放行所有按键
+        hook::disable();
         error_box(&format!("程序异常，即将退出：\n{info}"))
     }));
     unsafe {
@@ -129,17 +144,21 @@ fn recognize(rx: mpsc::Receiver<Vec<f32>>, ui: ui::Ui) {
     let mut asr = match Asr::load(MODEL_DIR, recognizer_threads()) {
         Ok(asr) => asr,
         Err(e) => {
+            // 先退出（摘掉键盘钩子）再弹窗
+            ui.quit();
             error_box(&format!(
                 "{e}\n\n请确认 models 文件夹和 capslockvoice.exe 放在一起。"
             ));
-            ui.quit();
             return;
         }
     };
     ui.ready();
     for samples in rx {
+        if quitting() {
+            break;
+        }
         let text = asr.transcribe(samples);
-        if !text.is_empty() && !inject::type_text(&text) {
+        if !quitting() && !text.is_empty() && !inject::type_text(&text) {
             ui.notice(ui::Notice::InjectFailed, 0);
         }
         ui.busy(false);

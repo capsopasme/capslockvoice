@@ -10,9 +10,9 @@ public static class Keys {
     [DllImport("user32.dll")] static extern short GetKeyState(int vk);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string cls, string name);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
-    public static bool CloseApp() {
+    public static bool Notify(uint msg, int wparam) {
         IntPtr hwnd = FindWindowW("CapsLockVoiceWindow", null);
-        return hwnd != IntPtr.Zero && PostMessageW(hwnd, 0x10, IntPtr.Zero, IntPtr.Zero);
+        return hwnd != IntPtr.Zero && PostMessageW(hwnd, msg, (IntPtr)wparam, IntPtr.Zero);
     }
     public static void CapsLock(int holdMs) {
         keybd_event(0x14, 0x3A, 0, UIntPtr.Zero);
@@ -65,6 +65,17 @@ try {
         $app.Refresh()
         if ($app.HasExited) { throw '长按之后程序退出了' }
         Note '键盘钩子：长按被拦截，短按照常切换大小写'
+
+        # 模拟解锁（WM_WTSSESSION_CHANGE）和唤醒（WM_POWERBROADCAST）：钩子重装后行为不变
+        if (-not ([Keys]::Notify(0x2B1, 8) -and [Keys]::Notify(0x218, 0x12))) { throw '找不到程序窗口' }
+        Start-Sleep 1
+        $start = [Keys]::IsOn()
+        [Keys]::CapsLock(1200)
+        if ([Keys]::IsOn() -ne $start) { throw '重装钩子后长按切换了大小写' }
+        [Keys]::CapsLock(60)
+        if ([Keys]::IsOn() -eq $start) { throw '重装钩子后短按没有切换大小写' }
+        [Keys]::CapsLock(60)
+        Note '解锁/唤醒后重装钩子：行为不变'
     }
     else {
         Note '这台机器不支持模拟按键，跳过钩子测试'
@@ -73,10 +84,28 @@ try {
     $second = Start-Process $Exe -PassThru
     if (-not $second.WaitForExit(5000)) { $second.Kill(); throw '重复启动没有自动退出' }
 
-    if ([Keys]::CloseApp()) {
+    if ([Keys]::Notify(0x10, 0)) {
         if (-not $app.WaitForExit(10000)) { throw '退出超时' }
         if ($app.ExitCode -ne 0) { throw "退出时崩溃，代码 $($app.ExitCode)" }
         Note '中文路径、单实例、正常退出：通过'
+
+        # 缺模型时要先摘钩子再弹窗：弹窗开着的时候长按也应当照常切换大小写
+        Remove-Item -Recurse -Force (Join-Path $dir 'models')
+        $broken = Start-Process $Exe -PassThru
+        try {
+            Start-Sleep 5
+            if ($broken.HasExited) { throw '缺模型时应当停在报错弹窗上' }
+            if ($inputWorks) {
+                $start = [Keys]::IsOn()
+                [Keys]::CapsLock(1200)
+                if ([Keys]::IsOn() -eq $start) { throw '报错弹窗开着时钩子没有摘掉' }
+                [Keys]::CapsLock(50)
+                Note '缺模型：报错弹窗开着时键盘钩子已摘除'
+            }
+        }
+        finally {
+            if (-not $broken.HasExited) { Stop-Process -Id $broken.Id -Force }
+        }
     }
     else {
         Note '找不到程序窗口，跳过退出测试'

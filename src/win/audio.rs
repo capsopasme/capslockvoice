@@ -115,8 +115,8 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Vec<f32>>, ui: Ui) {
     let devices = match devices {
         Ok(d) => d,
         Err(e) => {
-            super::error_box(&format!("无法访问音频设备：{e}"));
             ui.quit();
+            super::error_box(&format!("无法访问音频设备：{e}"));
             return;
         }
     };

@@ -27,7 +27,7 @@ pub enum Event {
     OtherKeyDown,
     /// 当前定时器到点：Pending 时是长按阈值，Recording 时是最长录音时间。
     Timer,
-    /// 锁屏、休眠等：之后很可能收不到松开事件。
+    /// 锁屏、休眠、切到管理员窗口等：之后很可能收不到松开事件。
     Reset,
 }
 

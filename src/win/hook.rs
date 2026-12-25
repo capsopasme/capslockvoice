@@ -1,11 +1,12 @@
 //! 低级键盘钩子线程。回调里只做状态切换和非阻塞的投递。
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
 use capslockvoice::asr::MAX_RECORD_SECS;
-use capslockvoice::gesture::{Action, Event, Gesture, Outcome};
+use capslockvoice::gesture::{self, Action, Event, Gesture, Outcome};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -23,11 +24,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::audio::Cmd;
+use super::focus;
 use super::inject::{self, Key};
 use super::ui::Ui;
 
 /// 按住超过这么久算长按。短于它就是普通的大小写切换。
 const HOLD_MS: u32 = 300;
+/// 按住期间多久复核一次“还看不看得到键盘”。松开后这个定时器就关掉。
+const WATCH_MS: u32 = 200;
+
+/// 置位后钩子放行一切按键。用于弹出致命错误框的时候。
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn disable() {
+    DISABLED.store(true, Ordering::Relaxed);
+}
 
 /// 会话锁定/休眠：松开事件可能收不到了
 pub const WM_HOOK_RESET: u32 = WM_APP + 100;
@@ -39,6 +50,7 @@ struct State {
     audio: Sender<Cmd>,
     ui: Ui,
     timer: usize,
+    watch: usize,
 }
 
 thread_local! {
@@ -87,6 +99,7 @@ fn run(audio: Sender<Cmd>, ui: Ui, ready: Sender<Option<u32>>) {
             audio,
             ui,
             timer: 0,
+            watch: 0,
         });
     });
     let Some(mut hook) = install() else {
@@ -100,9 +113,16 @@ fn run(audio: Sender<Cmd>, ui: Ui, ready: Sender<Option<u32>>) {
         match msg.message {
             // KillTimer 不会撤回已经入队的 WM_TIMER，所以要核对编号
             WM_TIMER => {
-                let current = STATE.with(|s| s.borrow().as_ref().map_or(0, |s| s.timer));
-                if current != 0 && msg.wParam.0 == current {
-                    handle(Event::Timer, None);
+                let (timer, watch) =
+                    STATE.with(|s| s.borrow().as_ref().map_or((0, 0), |s| (s.timer, s.watch)));
+                let id = msg.wParam.0;
+                if id != 0 && (id == timer || id == watch) {
+                    // 按住期间切到了管理员窗口或安全桌面，松开事件收不到了：放弃这次录音
+                    if focus::keyboard_hidden() {
+                        handle(Event::Reset, None);
+                    } else if id == timer {
+                        handle(Event::Timer, None);
+                    }
                 }
             }
             WM_HOOK_RESET => {
@@ -110,12 +130,13 @@ fn run(audio: Sender<Cmd>, ui: Ui, ready: Sender<Option<u32>>) {
             }
             WM_HOOK_REINSTALL => {
                 handle(Event::Reset, None);
-                unsafe {
-                    let _ = UnhookWindowsHookEx(hook);
-                }
-                match install() {
-                    Some(new) => hook = new,
-                    None => super::error_box("键盘钩子重新安装失败，请重启本程序"),
+                // 先装新的再卸旧的：万一装不上，旧钩子还在。
+                // 这里不能弹窗，弹窗的模态循环会丢掉发给本线程的消息
+                if let Some(new) = install() {
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
+                    hook = new;
                 }
             }
             _ => {}
@@ -163,6 +184,15 @@ fn handle(event: Event, key: Option<Key>) -> bool {
                 Action::ReplayKey => keys.extend(key.map(inject::replay)),
             }
         }
+        let holding = matches!(
+            state.gesture.state(),
+            gesture::State::Pending | gesture::State::Recording | gesture::State::Consumed
+        );
+        if !holding {
+            disarm(&mut state.watch);
+        } else if state.watch == 0 {
+            arm(&mut state.watch, WATCH_MS);
+        }
         (swallow, keys)
     });
     // 释放借用之后再发送：SendInput 会让钩子看到这些按键
@@ -194,7 +224,7 @@ fn modifier_down() -> bool {
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
+    if code == HC_ACTION as i32 && !DISABLED.load(Ordering::Relaxed) {
         // SAFETY: code == HC_ACTION 时 lparam 指向系统提供的 KBDLLHOOKSTRUCT
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         // 自己发出去的按键（补发的 CapsLock、上屏的文字）一律放行
@@ -230,4 +260,73 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::Receiver;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    };
+
+    use super::*;
+
+    /// 模拟一次物理按键（不带 MAGIC，钩子当作用户按的）。
+    fn press(ms: u64) {
+        let input = |flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_CAPITAL,
+                    wScan: 0x3A,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let send = |i: INPUT| unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        send(input(KEYBD_EVENT_FLAGS(0)));
+        sleep(Duration::from_millis(ms));
+        send(input(KEYEVENTF_KEYUP));
+        sleep(Duration::from_millis(300));
+    }
+
+    fn drain(rx: &Receiver<Cmd>) -> String {
+        rx.try_iter()
+            .map(|c| match c {
+                Cmd::Start => 'S',
+                Cmd::Finish => 'F',
+                Cmd::Cancel => 'C',
+            })
+            .collect()
+    }
+
+    /// 真的装钩子、真的按键。正常桌面上的长按必须以“上屏”结束：
+    /// 复核定时器一旦误判，长按就全部失效。
+    #[test]
+    fn real_hook_commits_a_hold_and_drops_a_tap() {
+        if std::env::var_os("CAPSLOCKVOICE_GUI_TEST").is_none() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let hook = start(tx, Ui::dummy()).expect("装钩子");
+        for round in ["首次", "重装钩子后"] {
+            press(1200);
+            assert_eq!(drain(&rx), "SF", "{round}长按");
+            press(60);
+            assert_eq!(drain(&rx), "SC", "{round}短按");
+            press(60); // 把大小写状态切回去
+            assert_eq!(drain(&rx), "SC", "{round}短按");
+            unsafe {
+                let _ = PostThreadMessageW(hook.thread_id, WM_HOOK_REINSTALL, WPARAM(0), LPARAM(0));
+            }
+            sleep(Duration::from_millis(300));
+        }
+        hook.stop();
+        println!("hook: 长按上屏、短按丢弃，重装钩子前后一致");
+    }
 }

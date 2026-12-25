@@ -30,7 +30,7 @@ jobs:
         run: |
           cargo test --release -- --nocapture --test-threads=1 2>&1 | Tee-Object test.log
           $code = $LASTEXITCODE
-          Get-Content test.log -Encoding utf8 | Select-String '^(zh:|en:|quiet:|long |inject:|test result)|panicked' |
+          Get-Content test.log -Encoding utf8 | Select-String '(zh:|en:|quiet:|long \(|inject:|keystate:|uipi:|hook:|test result)|panicked' |
             ForEach-Object { Write-Host "::notice title=test::$_" }
           exit $code
 

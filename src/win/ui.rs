@@ -4,11 +4,14 @@
 use std::cell::Cell;
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification, HPOWERNOTIFY,
+};
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
@@ -17,11 +20,12 @@ use windows::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, DEVICE_NOTIFY_WINDOW_HANDLE,
+    HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXSMICON,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
     WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -93,6 +97,12 @@ impl Ui {
     pub fn quit(self) {
         self.post(WM_CLOSE, 0, 0);
     }
+
+    /// 测试用：没有窗口，发出的消息无人处理。
+    #[cfg(test)]
+    pub fn dummy() -> Self {
+        Self(0)
+    }
 }
 
 // 只在 UI 线程访问。全用 Cell：菜单和 Shell_NotifyIcon 会让窗口过程重入。
@@ -104,6 +114,7 @@ thread_local! {
     static RECORDING: Cell<bool> = const { Cell::new(false) };
     static BUSY: Cell<u32> = const { Cell::new(0) };
     static ICONS: Cell<[isize; 4]> = const { Cell::new([0; 4]) };
+    static POWER_NOTIFY: Cell<Option<HPOWERNOTIFY>> = const { Cell::new(None) };
 }
 
 pub fn create() -> Option<Ui> {
@@ -149,7 +160,15 @@ pub fn create() -> Option<Ui> {
 
         // 资源管理器重启后图标会消失，需要重新添加
         TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        // 以管理员身份运行时，UIPI 会拦掉资源管理器（普通权限）发来的消息
+        for msg in [TASKBAR_CREATED.get(), WM_TRAY] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
+        }
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        // 新式待机（S0）的机器要显式注册才能收到休眠/唤醒通知
+        POWER_NOTIFY.set(
+            RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE).ok(),
+        );
         notify(NIM_ADD, None);
         Some(Ui(hwnd.0 as isize))
     }
@@ -207,7 +226,10 @@ fn notify(action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, balloon: Optio
         copy_wide(&mut data.szInfo, text);
     }
     unsafe {
-        let _ = Shell_NotifyIconW(action, &data);
+        if !Shell_NotifyIconW(action, &data).as_bool() && action == NIM_MODIFY {
+            // 开机时资源管理器还没就绪的话，当初可能没添加成功
+            let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        }
     }
 }
 
@@ -369,7 +391,11 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_DESTROY => unsafe {
+            super::begin_quit();
             remove_icon();
+            if let Some(handle) = POWER_NOTIFY.take() {
+                let _ = UnregisterSuspendResumeNotification(handle);
+            }
             let _ = WTSUnRegisterSessionNotification(hwnd);
             PostQuitMessage(0);
         },

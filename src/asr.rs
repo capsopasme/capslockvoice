@@ -27,6 +27,8 @@ const VAD_WINDOW: usize = 512;
 const LANGUAGE: &str = "zh";
 const TARGET_LEVEL: f32 = 0.1;
 const MAX_GAIN: f32 = 20.0;
+/// 估计语音电平时跳过的最响窗口数（20ms 一个），用来排除按键咔哒声。
+const TRANSIENT_WINDOWS: usize = 4;
 
 const MODEL_FILE: &str = "model.int8.onnx";
 const TOKENS_FILE: &str = "tokens.txt";
@@ -127,8 +129,10 @@ impl Asr {
     }
 }
 
-/// 音量归一化，只放大不缩小。用 20ms 窗口 RMS（去直流）的 95 分位估计语音电平，
-/// 这样松开按键的咔哒声之类的尖峰不会把增益带偏。
+/// 音量归一化，只放大不缩小。语音电平取第 5 响的 20ms 窗口的 RMS（去直流）。
+///
+/// 跳过的是固定个数而不是比例：按住停几秒只说一个字时，语音占不到整段的 5%，
+/// 按分位数取会取到底噪，把人声放大 20 倍削成方波。
 pub fn boost(samples: &mut [f32]) {
     let mut levels: Vec<f32> = samples
         .chunks(SAMPLE_RATE / 50)
@@ -141,7 +145,8 @@ pub fn boost(samples: &mut [f32]) {
     if levels.is_empty() {
         return;
     }
-    let index = (levels.len() - 1) * 95 / 100;
+    let skip = TRANSIENT_WINDOWS.min(levels.len() / 4);
+    let index = levels.len() - 1 - skip;
     let level = *levels.select_nth_unstable_by(index, f32::total_cmp).1;
     if level > 0.0 && level < TARGET_LEVEL {
         let gain = (TARGET_LEVEL / level).min(MAX_GAIN);
@@ -298,6 +303,20 @@ mod tests {
             assert_eq!(s, before);
         }
         boost(&mut []);
+    }
+
+    #[test]
+    fn short_word_after_a_long_pause_is_not_clipped() {
+        // 5 秒录音：安静底噪里只有 0.25 秒正常音量的人声
+        let mut s: Vec<f32> = (0..80_000)
+            .map(|i| (i as f32 * 0.7).sin() * 0.002)
+            .collect();
+        for (i, x) in s.iter_mut().enumerate().skip(70_000).take(4_000) {
+            *x = (i as f32 * 0.3).sin() * 0.6;
+        }
+        let before = s.clone();
+        boost(&mut s);
+        assert_eq!(s, before);
     }
 
     #[test]

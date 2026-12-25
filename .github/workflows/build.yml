@@ -1,0 +1,64 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # 仅打 v* 标签时用来建 Release
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch models
+        shell: pwsh
+        run: ./scripts/fetch-models.ps1 -TestWavs test_wavs
+
+      - name: Test
+        shell: pwsh
+        env:
+          CAPSLOCKVOICE_MODEL_DIR: ${{ github.workspace }}\models
+          CAPSLOCKVOICE_WAV_DIR: ${{ github.workspace }}\test_wavs
+          CAPSLOCKVOICE_GUI_TEST: '1'
+        run: |
+          cargo test --release -- --nocapture --test-threads=1 2>&1 | Tee-Object test.log
+          $code = $LASTEXITCODE
+          Get-Content test.log -Encoding utf8 | Select-String '^(zh:|en:|quiet:|long |inject:|test result)|panicked' |
+            ForEach-Object { Write-Host "::notice title=test::$_" }
+          exit $code
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/CapsLockVoice | Out-Null
+          Copy-Item target/release/capslockvoice.exe, README.md dist/CapsLockVoice/
+          Copy-Item -Recurse models dist/CapsLockVoice/models
+
+      - name: Smoke test
+        shell: pwsh
+        run: ./scripts/smoke-test.ps1 -Exe dist/CapsLockVoice/capslockvoice.exe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CapsLockVoice-win-x64
+          path: dist
+          retention-days: 30
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Compress-Archive dist/CapsLockVoice CapsLockVoice-win-x64.zip
+          gh release create $env:GITHUB_REF_NAME CapsLockVoice-win-x64.zip --generate-notes

@@ -1,0 +1,3 @@
+# sherpa-onnx 的 Windows 预编译静态库用 /MT（静态 CRT）构建，这里必须一致。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
